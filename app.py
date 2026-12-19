@@ -55,7 +55,15 @@ for key, default in [("kalshi_props", []), ("kalshi_ml", []), ("csv_lines", []),
 
 if not demo_mode:
     st.sidebar.subheader("Lines")
-    st.sidebar.caption("Kalshi lines load automatically. Add a CSV or manual lines to include more.")
+    st.sidebar.caption("Kalshi lines load automatically. Add PrizePicks, CSV or manual lines to include more.")
+    pp_text = st.sidebar.text_area(
+        "PrizePicks lines (one per line)", height=140,
+        placeholder="Jalen Brunson, Points, 27.5\nNikola Jokic Rebs+Asts 20.5",
+        help="Player, stat, line. Then tap Refresh picks.")
+    pp_breakeven = st.sidebar.number_input(
+        "PrizePicks break-even per pick (%)", 50.0, 70.0, 57.7, step=0.1,
+        help="Used as the 'market price' for edge. 57.7% is about a 2-pick 3x entry; "
+             "check your own entry's payout.")
     up = st.sidebar.file_uploader("Sportsbook lines CSV", type="csv",
                                   help="Columns: player, stat, line, over_odds, under_odds (American)")
     if up is not None:
@@ -110,7 +118,11 @@ if refresh or ss.ran_mode != mode:          # runs automatically on first visit 
         with st.spinner("Reading Kalshi markets…"):
             kprops, kgames, ss.notes = odds.fetch_kalshi_all()
         available = sorted({l.game_date for l in kprops if l.game_date} | {g.game_date for g in kgames})
-        lines = pipeline.select_slate(kprops + ss.csv_lines + manual_lines(), slate, int(max_players))
+        pp_lines, pp_skipped = odds.parse_pasted_lines(pp_text, pp_breakeven / 100)
+        if pp_lines:
+            ss.notes.append(f"PrizePicks: {len(pp_lines)} pasted lines")
+        ss.notes += [f"Skipped \"{t}\": {why}" for t, why in pp_skipped]
+        lines = pipeline.select_slate(kprops + ss.csv_lines + manual_lines() + pp_lines, slate, int(max_players))
         games = [g for g in kgames if g.game_date == slate]
         if (kprops or kgames) and not lines and not games:
             ss.notes.append(f"No Kalshi markets for {slate}. Dates available: {', '.join(available[:6])}. "

@@ -184,6 +184,66 @@ def fetch_kalshi_all(session: requests.Session | None = None):
     return props, games, notes
 
 
+# ---------- pasted lines (PrizePicks etc.) ----------
+
+def _key(text: str) -> str:
+    return re.sub(r"[^a-z0-9+]", "", text.lower())
+
+
+_STAT_ALIASES = {
+    "PTS": ["points", "pts"],
+    "REB": ["rebounds", "rebs", "reb"],
+    "AST": ["assists", "asts", "ast"],
+    "FG3M": ["3ptmade", "3pointersmade", "3pointmade", "3pm", "threes", "3ptmd", "threepointersmade"],
+    "STL": ["steals", "stl"],
+    "BLK": ["blocks", "blks", "blk", "blockedshots"],
+    "TOV": ["turnovers", "tov", "to"],
+    "PRA": ["pts+rebs+asts", "points+rebounds+assists", "pra"],
+    "PR": ["pts+rebs", "points+rebounds", "pr"],
+    "PA": ["pts+asts", "points+assists", "pa"],
+    "RA": ["rebs+asts", "rebounds+assists", "ra"],
+}
+STAT_LOOKUP = {k: stat for stat, keys in _STAT_ALIASES.items() for k in keys}
+
+
+def parse_pasted_lines(text: str, price: float | None = None, source: str = "prizepicks"):
+    """Parse one prop per line, e.g. 'Jalen Brunson, Points, 27.5' or
+    'Jalen Brunson Pts+Rebs+Asts 41.5'. Returns (lines, skipped) where skipped
+    is a list of (line, reason) for anything unsupported (e.g. Fantasy Score).
+
+    `price` is the implied probability assigned to both sides (PrizePicks has
+    no per-side odds; pass its per-pick break-even)."""
+    lines: list[PropLine] = []
+    skipped: list[tuple[str, str]] = []
+    for raw in (text or "").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:more|less|over|under|higher|lower)?\s*$", raw, re.I)
+        if not m:
+            skipped.append((raw, "no line number found"))
+            continue
+        line = float(m.group(1))
+        head = raw[:m.start()].strip(" ,|\t-–:")
+        name, stat = None, None
+        parts = [p.strip() for p in re.split(r"[,|\t]", head) if p.strip()]
+        if len(parts) >= 2:
+            name, stat_text = parts[0], " ".join(parts[1:])
+            stat = STAT_LOOKUP.get(_key(stat_text))
+        else:
+            words = head.split()
+            for k in range(min(5, len(words) - 1), 0, -1):  # longest stat phrase first
+                cand = STAT_LOOKUP.get(_key(" ".join(words[-k:])))
+                if cand:
+                    name, stat = " ".join(words[:-k]), cand
+                    break
+        if not name or not stat:
+            skipped.append((raw, "stat not recognised or not supported (e.g. Fantasy Score)"))
+        else:
+            lines.append(PropLine(name, stat, line, price, price, source))
+    return lines, skipped
+
+
 # ---------- manual / CSV ----------
 
 CSV_TEMPLATE = "player,stat,line,over_odds,under_odds,source,game_date\n"

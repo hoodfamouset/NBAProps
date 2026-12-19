@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 from scipy import stats
 
-from nba_board import db, demo, model, odds, pipeline, views
+from nba_board import data, db, demo, model, odds, pipeline, views
 
 
 def make_logs(n=40, pts=20.0, sd=5.0, mins=32.0, seed=0, **extra):
@@ -342,3 +342,26 @@ def test_select_slate_filters_date_and_caps_players_but_keeps_manual():
              mk("Mine", "2026-12-19", 0, "manual"), mk("Undated", "", 0, "csv")]
     out = {l.player for l in pipeline.select_slate(lines, "2026-12-19", max_players=2)}
     assert out == {"Hot", "Mid", "Mine", "Undated"}
+
+
+# ---------- pasted PrizePicks lines & name matching ----------
+
+def test_parse_pasted_lines_formats_and_skips():
+    txt = ("Jalen Brunson, Points, 27.5\nNikola Jokic Rebs+Asts 20.5\nAnthony Edwards | 3-PT Made | 3.5\n"
+           "Karl-Anthony Towns  Pts+Rebs+Asts  41.5 less\nLuka Doncic Fantasy Score 55.5\ngarbage\n\n")
+    lines, skipped = odds.parse_pasted_lines(txt, 0.577)
+    got = [(l.player, l.stat, l.line) for l in lines]
+    assert got == [("Jalen Brunson", "PTS", 27.5), ("Nikola Jokic", "RA", 20.5),
+                   ("Anthony Edwards", "FG3M", 3.5), ("Karl-Anthony Towns", "PRA", 41.5)]
+    assert all(l.source == "prizepicks" and l.over_price == l.under_price == 0.577 for l in lines)
+    assert [s[0] for s in skipped] == ["Luka Doncic Fantasy Score 55.5", "garbage"]
+    assert odds.parse_pasted_lines("", 0.5) == ([], [])
+
+
+def test_match_player_ignores_accents_and_prefers_active():
+    roster = [{"id": 1, "full_name": "Nikola Jokić", "is_active": True},
+              {"id": 2, "full_name": "Nikola Jokic", "is_active": False},
+              {"id": 3, "full_name": "Karl-Anthony Towns", "is_active": True}]
+    assert data.match_player("nikola jokic", roster)["id"] == 1
+    assert data.match_player("Karl Anthony Towns", roster)["id"] == 3
+    assert data.match_player("Nobody Here", roster) is None

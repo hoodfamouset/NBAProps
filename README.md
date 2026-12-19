@@ -14,6 +14,10 @@ python -m pytest              # model / DB / parser tests
 Live workflow: open the app. It pulls Kalshi's open NBA markets for the slate date (Eastern time),
 loads game logs for the most-traded players (default 40, adjustable), runs the model and fills the
 board on its own. Tap **Refresh picks** to re-run. "What was loaded" explains anything missing.
+PrizePicks: paste lines into the sidebar box, one per line (`Jalen Brunson, Points, 27.5` or
+`Nikola Jokic Rebs+Asts 20.5`), then tap Refresh picks. PrizePicks has no per-side odds, so "edge" is
+measured against an adjustable break-even % (default 57.7%, roughly a 2-pick 3x entry; check your own
+payout). Unsupported stats such as Fantasy Score are skipped and listed under "What was loaded".
 Optionally add sportsbook lines via CSV (`player,stat,line,over_odds,under_odds`, American odds) or the
 manual table. Then **Save this board to history**, and settle picks later in **Settle picks**
 (enter the actual stat and it decides Win/Loss/Push, or click the result).

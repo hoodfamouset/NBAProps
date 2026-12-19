@@ -6,6 +6,7 @@ NBA.com sometimes blocks cloud IPs; running locally is the reliable path.
 from __future__ import annotations
 
 import time
+import unicodedata
 from datetime import date
 from pathlib import Path
 
@@ -32,15 +33,30 @@ def _cache_path(kind: str, key: str) -> Path:
     return CACHE_DIR / f"{kind}_{key}_{date.today().isoformat()}.csv"  # refreshed daily
 
 
+def _norm_name(name: str) -> str:
+    """Lowercase, accent-free, punctuation-free ('Nikola Jokić' == 'nikola jokic')."""
+    s = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    return " ".join(s.lower().replace(".", "").replace("'", "").replace("-", " ").split())
+
+
+def match_player(name: str, players: list[dict]) -> dict | None:
+    """Best match from nba_api's static player list; prefers active players."""
+    target = _norm_name(name)
+    hits = [p for p in players if _norm_name(p["full_name"]) == target]
+    if not hits:
+        return None
+    return sorted(hits, key=lambda p: not p.get("is_active", False))[0]
+
+
 def fetch_player_logs(player_name: str, seasons: list[str] | None = None) -> pd.DataFrame | None:
     """Regular-season game logs for the current + previous season, any order."""
     from nba_api.stats.endpoints import playergamelog
     from nba_api.stats.static import players
 
-    matches = players.find_players_by_full_name(player_name)
-    if not matches:
+    match = match_player(player_name, players.get_players())
+    if match is None:
         return None
-    pid = matches[0]["id"]
+    pid = match["id"]
     seasons = seasons or [current_season(), previous_season(current_season())]
     frames = []
     for season in seasons:
