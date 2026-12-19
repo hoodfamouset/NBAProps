@@ -1,0 +1,223 @@
+"""Streamlit board.  Run with:  streamlit run app.py"""
+from __future__ import annotations
+
+import importlib.util
+from datetime import date
+
+import pandas as pd
+import streamlit as st
+
+from nba_board import data, db, demo, model, odds, pipeline
+from nba_board.views import board_frame, fmt_line, ml_frame, pct
+
+TOP_N = 6
+st.set_page_config(page_title="NBA Prop Board", layout="wide")
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_logs(name: str):
+    return data.fetch_player_logs(name)
+
+
+# ---------- sidebar: mode + inputs ----------
+
+has_nba_api = importlib.util.find_spec("nba_api") is not None
+st.sidebar.title("NBA Prop Board")
+mode = st.sidebar.radio(
+    "Data mode", ["Live", "Demo (synthetic)"], index=0 if has_nba_api else 1,
+    help="Demo uses made-up players and a separate database.",
+)
+demo_mode = mode.startswith("Demo")
+if not demo_mode and not has_nba_api:
+    st.sidebar.error("nba_api is not installed (pip install nba_api). Switch to Demo or install it.")
+    st.stop()
+
+conn = db.connect("nba_demo.db" if demo_mode else "nba_board.db")
+game_day = st.sidebar.date_input("Slate date", value=date.today())
+include_flagged = st.sidebar.checkbox("Allow low-sample props on the board", value=False)
+if demo_mode:
+    st.sidebar.warning("Demo mode: synthetic data, saved to nba_demo.db only.")
+
+ss = st.session_state
+for key, default in [("kalshi_props", []), ("kalshi_ml", []), ("csv_lines", []), ("eval", None),
+                     ("ml_eval", None), ("errors", [])]:
+    ss.setdefault(key, default)
+
+if not demo_mode:
+    st.sidebar.subheader("Lines")
+    if st.sidebar.button("Fetch Kalshi markets"):
+        try:
+            with st.spinner("Reading Kalshi public market data…"):
+                ss.kalshi_props = odds.fetch_kalshi_props()
+                ss.kalshi_ml = odds.fetch_kalshi_moneylines()
+            st.sidebar.success(f"{len(ss.kalshi_props)} player lines, {len(ss.kalshi_ml)} games")
+        except Exception as e:  # network/format problems shouldn't crash the app
+            st.sidebar.error(f"Kalshi fetch failed: {e}")
+    up = st.sidebar.file_uploader("Sportsbook lines CSV", type="csv",
+                                  help="Columns: player, stat, line, over_odds, under_odds (American)")
+    if up is not None:
+        try:
+            ss.csv_lines = odds.parse_csv_lines(up)
+        except Exception as e:
+            st.sidebar.error(f"CSV problem: {e}")
+    st.sidebar.download_button("CSV template", odds.CSV_TEMPLATE, "lines_template.csv")
+
+st.title("NBA Prop Board")
+st.caption("Probabilities come from the model; a recommendation is only the side the model rates "
+           "higher. Edge compares the model to the market price when one is available.")
+
+manual_df = pd.DataFrame(columns=["player", "stat", "line", "over_odds", "under_odds"])
+minutes_df = pd.DataFrame({"player": pd.Series(dtype=str), "expected_minutes": pd.Series(dtype=float)})
+if not demo_mode:
+    with st.expander("Manual lines and minutes overrides"):
+        manual_df = st.data_editor(
+            manual_df, num_rows="dynamic", key="manual",
+            column_config={"stat": st.column_config.SelectboxColumn(options=model.ALL_STATS)},
+        )
+        st.caption("Optional: expected minutes (e.g. after injury news) rescale a player's projection.")
+        minutes_df = st.data_editor(minutes_df, num_rows="dynamic", key="minutes")
+
+
+def manual_lines() -> list[odds.PropLine]:
+    out = []
+    for r in manual_df.dropna(subset=["player", "stat", "line"]).itertuples(index=False):
+        def px(v):
+            return None if pd.isna(v) else odds.american_to_prob(float(v))
+        out.append(odds.PropLine(str(r.player).strip(), str(r.stat).upper(), float(r.line),
+                                 px(r.over_odds), px(r.under_odds), "manual"))
+    return out
+
+
+# ---------- run the model ----------
+
+if st.button("Run model", type="primary"):
+    ss.errors = []
+    if demo_mode:
+        lines = demo.demo_lines()
+        games, nets = demo.demo_moneylines()
+        logs_for = demo.demo_logs
+    else:
+        lines = ss.kalshi_props + ss.csv_lines + manual_lines()
+        games = ss.kalshi_ml
+        nets = {}
+
+        def logs_for(name: str):
+            try:
+                return cached_logs(name)
+            except Exception as e:
+                ss.errors.append(f"{name}: {e}")
+                return None
+
+        if games:
+            try:
+                nets = data.fetch_team_net_ratings()
+            except Exception as e:
+                ss.errors.append(f"team ratings: {e}")
+
+    overrides = {}
+    for r in minutes_df.dropna().itertuples(index=False):
+        overrides[str(r.player).strip()] = float(r.expected_minutes)
+
+    if not lines and not games:
+        st.warning("No lines yet. Fetch Kalshi markets, upload a CSV, or add lines manually.")
+    else:
+        with st.spinner(f"Projecting {len(lines)} lines…"):
+            ss.eval = pipeline.evaluate_lines(lines, logs_for, overrides) if lines else None
+            ss.ml_eval = pipeline.evaluate_moneylines(games, nets) if games and nets else None
+
+for e in ss.errors[:5]:
+    st.warning(e)
+
+# ---------- tabs ----------
+
+tab_board, tab_all, tab_ml, tab_settle, tab_hist = st.tabs(
+    ["Board", "All projections", "Moneylines", "Settle picks", "History"]
+)
+ev, ml = ss.eval, ss.ml_eval
+top = pipeline.top_props(ev, TOP_N, include_flagged) if ev is not None else None
+
+with tab_board:
+    if top is None:
+        st.info("Press **Run model** to build the board.")
+    elif top.empty:
+        st.info("No props qualified (not enough game history, or everything was excluded). "
+                "See the 'All projections' tab for reasons.")
+    else:
+        st.subheader(f"Top {len(top)} props by model probability")
+        st.dataframe(board_frame(top), hide_index=True)
+    if ml is not None and not ml.empty:
+        st.subheader("Moneylines")
+        st.dataframe(ml_frame(ml), hide_index=True)
+        st.caption("Moneyline model is deliberately simple (recent point differential + home court). "
+                   "Only picks with ≥3 pts of edge are marked recommended.")
+    can_save = (top is not None and not top.empty) or (ml is not None and not ml.empty)
+    if can_save and st.button("Save this board to history"):
+        saved = skipped = 0
+        if top is not None:
+            for _, r in top.iterrows():
+                ok = db.record_pick(conn, pipeline.prop_to_pick(r, game_day.isoformat()))
+                saved, skipped = saved + ok, skipped + (not ok)
+        if ml is not None and not ml.empty:
+            for _, r in ml[ml.recommended].iterrows():
+                ok = db.record_pick(conn, pipeline.ml_to_pick(r))
+                saved, skipped = saved + ok, skipped + (not ok)
+        st.success(f"Saved {saved} picks ({skipped} already on record).")
+
+with tab_all:
+    if ev is None:
+        st.info("Press **Run model** first.")
+    else:
+        ok = ev[~ev.excluded]
+        if not ok.empty:
+            st.dataframe(board_frame(ok.sort_values("p_win", ascending=False)), hide_index=True)
+        bad = ev[ev.excluded]
+        if not bad.empty:
+            st.subheader("Excluded")
+            st.dataframe(bad[["player", "stat", "line", "reason", "source"]], hide_index=True)
+
+with tab_ml:
+    if ml is None or ml.empty:
+        st.info("No moneyline markets loaded (Kalshi fetch needed, plus team ratings from nba_api).")
+    else:
+        st.dataframe(ml_frame(ml), hide_index=True)
+
+with tab_settle:
+    pend = db.pending(conn)
+    if not pend:
+        st.info("Nothing pending.")
+    for r in pend:
+        c = st.columns([5, 2, 2, 1, 1, 1])
+        label = (f"**{r['player']}** {r['stat']} {r['side']} {fmt_line(r['line'])}"
+                 if r["kind"] == "prop" else f"**{r['player']}** moneyline")
+        c[0].markdown(f"{label}  \n{r['game_date']} · model {pct(r['model_prob'])}")
+        actual = c[1].number_input("Actual", value=None, step=1.0, key=f"act{r['id']}",
+                                   label_visibility="collapsed", placeholder="actual stat") \
+            if r["kind"] == "prop" else None
+        if r["kind"] == "prop" and c[2].button("Settle from actual", key=f"auto{r['id']}"):
+            if actual is None:
+                st.warning("Enter the actual stat first.")
+            else:
+                db.settle(conn, r["id"], db.decide_result(r["side"], r["line"], actual), actual)
+                st.rerun()
+        for col, res in zip(c[3:], ["win", "loss", "push"]):
+            if col.button(res.capitalize(), key=f"{res}{r['id']}"):
+                db.settle(conn, r["id"], res, actual)
+                st.rerun()
+
+with tab_hist:
+    perf = db.performance(conn)
+    for label in ("all", "prop", "moneyline"):
+        p = perf[label]
+        st.markdown(f"**{label.capitalize()}**")
+        m = st.columns(5)
+        m[0].metric("Wins", p["wins"])
+        m[1].metric("Losses", p["losses"])
+        m[2].metric("Pushes", p["pushes"])
+        m[3].metric("Pending", p["pending"])
+        m[4].metric("Win rate", pct(p["win_rate"]) or "—", help="Wins ÷ (wins + losses); pushes excluded")
+    hist = pd.DataFrame([dict(r) for r in db.history(conn)])
+    if hist.empty:
+        st.info("No picks recorded yet.")
+    else:
+        st.dataframe(hist, hide_index=True)
+        st.download_button("Download history CSV", hist.to_csv(index=False), "nba_history.csv")

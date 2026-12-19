@@ -1,0 +1,7 @@
+pandas>=2.2
+numpy>=1.26
+scipy>=1.11
+requests>=2.31
+nba_api>=1.4
+streamlit>=1.40
+pytest>=8.0
