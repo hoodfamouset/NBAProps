@@ -14,6 +14,19 @@ from .odds import MoneylineMarket, PropLine
 ML_MIN_EDGE = 0.03  # moneyline is "recommended" only if model beats the market by 3+ pts
 
 
+def select_slate(lines: list[PropLine], slate_date: str, max_players: int = 40) -> list[PropLine]:
+    """Lines for one slate date (undated lines are kept), limited to the
+    `max_players` most-traded Kalshi players so game-log loading stays fast.
+    Manual / CSV lines are never dropped."""
+    dated = [l for l in lines if not l.game_date or l.game_date == slate_date]
+    volume: dict[str, float] = {}
+    for l in dated:
+        if l.source == "kalshi":
+            volume[l.player] = volume.get(l.player, 0.0) + l.volume
+    keep = set(sorted(volume, key=volume.get, reverse=True)[:max_players])
+    return [l for l in dated if l.source != "kalshi" or l.player in keep]
+
+
 def evaluate_lines(
     lines: list[PropLine],
     logs_for: Callable[[str], pd.DataFrame | None],

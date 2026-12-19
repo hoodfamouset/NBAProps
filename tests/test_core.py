@@ -278,3 +278,67 @@ def test_ml_frame_renders():
     out = views.ml_frame(pipeline.evaluate_moneylines(games, nets))
     assert list(out["Game"]) == ["AAA @ BBB", "CCC @ DDD"]
     assert set(out["Recommended"]) <= {"✅ yes", "lean only"}
+
+
+# ---------- slate selection & Kalshi aggregate ----------
+
+class _Resp:
+    def __init__(self, payload, fail=False):
+        self.payload, self.fail = payload, fail
+
+    def raise_for_status(self):
+        if self.fail:
+            import requests
+            raise requests.HTTPError("boom")
+
+    def json(self):
+        return self.payload
+
+
+class _FakeSession:
+    """Serves canned Kalshi markets per series ticker."""
+    def __init__(self, by_series, failing=()):
+        self.by_series, self.failing = by_series, set(failing)
+
+    def get(self, url, params=None, timeout=None):
+        series = params["series_ticker"]
+        return _Resp({"markets": self.by_series.get(series, []), "cursor": ""}, series in self.failing)
+
+
+def _pts(name, n, price, volume, event="KXNBAPTS-26DEC19NYKBOS"):
+    return {"event_ticker": event, "yes_sub_title": f"{name}: {n}+", "yes_ask_dollars": price,
+            "no_ask_dollars": f"{1 - float(price):.2f}", "volume": volume}
+
+
+def test_player_market_date_and_volume_from_event_ticker():
+    pl = odds.parse_player_market(_pts("A B", 20, "0.50", 120), "PTS")
+    assert pl.game_date == "2026-12-19" and pl.volume == 120 and pl.line == 19.5
+
+
+def test_team_alias_normalised():
+    assert odds.parse_event_ticker("KXNBAGAME-26DEC19PHOBRK") == ("2026-12-19", "PHX", "BKN")
+
+
+def test_fetch_kalshi_all_aggregates_and_reports_failures():
+    sess = _FakeSession({
+        "KXNBAPTS": [_pts("A B", 20, "0.50", 10), _pts("A B", 25, "0.30", 5),
+                     {"yes_sub_title": "garbage"}],
+        "KXNBAGAME": [
+            {"event_ticker": "KXNBAGAME-26DEC19NYKBOS", "ticker": "KXNBAGAME-26DEC19NYKBOS-NYK", "yes_ask_dollars": "0.40"},
+            {"event_ticker": "KXNBAGAME-26DEC19NYKBOS", "ticker": "KXNBAGAME-26DEC19NYKBOS-BOS", "yes_ask_dollars": "0.62"},
+        ],
+    }, failing={"KXNBAREB"})
+    props, games, notes = odds.fetch_kalshi_all(sess)
+    assert len(props) == 2 and len(games) == 1
+    assert (games[0].away, games[0].home, games[0].away_price, games[0].home_price) == ("NYK", "BOS", 0.40, 0.62)
+    text = " | ".join(notes)
+    assert "PTS props: 2 lines (3 markets)" in text and "REB props unavailable" in text
+
+
+def test_select_slate_filters_date_and_caps_players_but_keeps_manual():
+    mk = lambda p, d, v, src="kalshi": odds.PropLine(p, "PTS", 10.5, source=src, game_date=d, volume=v)
+    lines = [mk("Hot", "2026-12-19", 500), mk("Hot", "2026-12-19", 100), mk("Mid", "2026-12-19", 50),
+             mk("Cold", "2026-12-19", 1), mk("Tomorrow", "2026-12-20", 900),
+             mk("Mine", "2026-12-19", 0, "manual"), mk("Undated", "", 0, "csv")]
+    out = {l.player for l in pipeline.select_slate(lines, "2026-12-19", max_players=2)}
+    assert out == {"Hot", "Mid", "Mine", "Undated"}

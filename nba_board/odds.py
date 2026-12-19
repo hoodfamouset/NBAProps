@@ -33,6 +33,7 @@ class PropLine:
     under_price: float | None = None
     source: str = "manual"
     game_date: str = ""
+    volume: float = 0.0               # Kalshi contracts traded; used to pick liquid players
 
 
 @dataclass
@@ -43,6 +44,10 @@ class MoneylineMarket:
     away_price: float | None = None  # implied prob of the away team winning
     home_price: float | None = None
     source: str = "kalshi"
+
+
+# Kalshi sometimes uses non-NBA tricodes; map them to the ones nba_api uses.
+TEAM_ALIAS = {"PHO": "PHX", "BRK": "BKN", "CHO": "CHA", "NOR": "NOP", "GS": "GSW", "SA": "SAS", "NY": "NYK"}
 
 
 # ---------- price helpers ----------
@@ -94,7 +99,7 @@ def parse_event_ticker(event_ticker: str) -> tuple[str, str, str] | None:
     if not m or m.group(2) not in _MONTHS:
         return None
     yy, mon, dd, away, home = m.groups()
-    return f"20{yy}-{_MONTHS[mon]:02d}-{dd}", away, home
+    return (f"20{yy}-{_MONTHS[mon]:02d}-{dd}", TEAM_ALIAS.get(away, away), TEAM_ALIAS.get(home, home))
 
 
 def fetch_kalshi_moneylines(session: requests.Session | None = None) -> list[MoneylineMarket]:
@@ -106,6 +111,7 @@ def fetch_kalshi_moneylines(session: requests.Session | None = None) -> list[Mon
             continue
         date, away, home = parsed
         team = m.get("ticker", "").rsplit("-", 1)[-1]
+        team = TEAM_ALIAS.get(team, team)
         price = _dollars(m, "yes_ask")
         g = games.setdefault(m["event_ticker"], MoneylineMarket(away, home, date))
         if team == away:
@@ -136,9 +142,10 @@ def parse_player_market(m: dict, stat: str) -> PropLine | None:
         n = float(fs) + 0.5 if float(fs) % 1 == 0.5 else float(fs)
     line = n - 0.5
     yes, no = _dollars(m, "yes_ask"), _dollars(m, "no_ask")
-    date = (m.get("expected_expiration_time") or m.get("close_time") or "")[:10]
+    parsed = parse_event_ticker(m.get("event_ticker", ""))
+    date = parsed[0] if parsed else (m.get("expected_expiration_time") or m.get("close_time") or "")[:10]
     return PropLine(name, stat, line, over_price=yes, under_price=no,
-                    source="kalshi", game_date=date)
+                    source="kalshi", game_date=date, volume=float(m.get("volume") or 0))
 
 
 def fetch_kalshi_props(session: requests.Session | None = None) -> list[PropLine]:
@@ -151,6 +158,30 @@ def fetch_kalshi_props(session: requests.Session | None = None) -> list[PropLine
             continue  # missing/unreachable series: skip, don't fail the board
         lines += [pl for m in markets if (pl := parse_player_market(m, stat))]
     return lines
+
+
+def fetch_kalshi_all(session: requests.Session | None = None):
+    """Everything Kalshi offers that we use, plus human-readable notes on what
+    was (or wasn't) found, so an empty board always comes with a reason."""
+    session = session or requests.Session()
+    notes: list[str] = []
+    props: list[PropLine] = []
+    try:
+        games = fetch_kalshi_moneylines(session)
+        notes.append(f"Game winners: {len(games)} games found")
+    except (requests.RequestException, ValueError) as e:
+        games = []
+        notes.append(f"Game winners unavailable ({type(e).__name__})")
+    for series, stat in PLAYER_SERIES.items():
+        try:
+            markets = _get_markets(series, session)
+        except (requests.RequestException, ValueError) as e:
+            notes.append(f"{stat} props unavailable ({type(e).__name__})")
+            continue
+        parsed = [pl for m in markets if (pl := parse_player_market(m, stat))]
+        notes.append(f"{stat} props: {len(parsed)} lines ({len(markets)} markets)")
+        props += parsed
+    return props, games, notes
 
 
 # ---------- manual / CSV ----------

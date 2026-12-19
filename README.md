@@ -11,10 +11,12 @@ streamlit run app.py          # pick "Demo (synthetic)" in the sidebar to try it
 python -m pytest              # model / DB / parser tests
 ```
 
-Live workflow: **Fetch Kalshi markets** and/or upload a sportsbook CSV
-(`player,stat,line,over_odds,under_odds`, American odds optional) or type lines into the manual
-table -> **Run model** -> review the board -> **Save this board to history** -> settle picks later
-in the **Settle picks** tab (enter the actual stat and it decides Win/Loss/Push, or click the result).
+Live workflow: open the app. It pulls Kalshi's open NBA markets for the slate date (Eastern time),
+loads game logs for the most-traded players (default 40, adjustable), runs the model and fills the
+board on its own. Tap **Refresh picks** to re-run. "What was loaded" explains anything missing.
+Optionally add sportsbook lines via CSV (`player,stat,line,over_odds,under_odds`, American odds) or the
+manual table. Then **Save this board to history**, and settle picks later in **Settle picks**
+(enter the actual stat and it decides Win/Loss/Push, or click the result).
 
 Demo mode uses made-up players and writes to `nba_demo.db`, never to the real record (`nba_board.db`).
 
